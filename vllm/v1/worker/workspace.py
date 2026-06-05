@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import inspect
+import json
 import os
 from itertools import accumulate
 from math import prod
@@ -41,6 +42,9 @@ class WorkspaceManager:
         self._num_ubatches = num_ubatches if num_ubatches is not None else 1
         self._current_workspaces: list[torch.Tensor | None] = [
             None
+        ] * self._num_ubatches
+        self._sll_turboquant_workspace_high_water_bytes: list[int] = [
+            0
         ] * self._num_ubatches
         self._locked: bool = False
 
@@ -116,6 +120,87 @@ class WorkspaceManager:
             for i in range(len(shapes_and_dtypes))
         ]
 
+    def _caller_info(self) -> str:
+        """Find first frame outside WorkspaceManager."""
+        curr_frame = inspect.currentframe()
+        if curr_frame is None:
+            return "unknown"
+        # Walk up the stack skipping WorkspaceManager frames.
+        curr_frame = curr_frame.f_back
+        while curr_frame is not None:
+            if isinstance(curr_frame.f_locals.get("self"), WorkspaceManager):
+                curr_frame = curr_frame.f_back
+                continue
+            filename = os.path.basename(curr_frame.f_code.co_filename)
+            return f"{filename}:{curr_frame.f_lineno}:{curr_frame.f_code.co_name}"
+        return "unknown"
+
+    @staticmethod
+    def _is_turboquant_continuation_prefill_caller(caller_info: str) -> bool:
+        return (
+            "turboquant_attn.py" in caller_info
+            and "_continuation_prefill" in caller_info
+        )
+
+    def _log_turboquant_workspace_request(
+        self,
+        *,
+        caller_info: str,
+        ubatch_id: int,
+        required_bytes: int,
+        capacity_bytes: int,
+        locked: bool,
+        limiting: bool,
+    ) -> None:
+        """Emit bounded TurboQuant continuation-prefill pool high-water telemetry."""
+        if not self._is_turboquant_continuation_prefill_caller(caller_info):
+            return
+
+        previous_high_water = self._sll_turboquant_workspace_high_water_bytes[
+            ubatch_id
+        ]
+        if not limiting and required_bytes <= previous_high_water:
+            return
+
+        self._sll_turboquant_workspace_high_water_bytes[ubatch_id] = max(
+            previous_high_water,
+            required_bytes,
+        )
+        headroom_bytes = capacity_bytes - required_bytes
+        logger.info(
+            "[SLL_TURBOQUANT_WORKSPACE] %s",
+            json.dumps(
+                {
+                    "source": "runtime_request",
+                    "phase": "continuation_prefill",
+                    "caller": caller_info,
+                    "ubatch_id": ubatch_id,
+                    "requested_bytes_per_ubatch": required_bytes,
+                    "capacity_bytes_per_ubatch": capacity_bytes,
+                    "headroom_bytes_per_ubatch": headroom_bytes,
+                    "locked": locked,
+                    "limiting_allocator_observed": limiting,
+                    "num_ubatches": self._num_ubatches,
+                    "total_requested_bytes": required_bytes * self._num_ubatches,
+                    "total_headroom_bytes": headroom_bytes * self._num_ubatches,
+                },
+                sort_keys=True,
+            ),
+        )
+
+    def reserve_simultaneous_all_ubatches(
+        self, *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype]
+    ) -> None:
+        """Reserve simultaneous workspace capacity for every ubatch slot.
+
+        This is intended for warmup/profile paths before lock(). It does not
+        return tensor views, which prevents callers from accidentally keeping
+        stale views while another ubatch slot is resized.
+        """
+        actual_bytes = [_compute_bytes(s, d) for s, d in shapes_and_dtypes]
+        aligned_bytes = [round_up(actual, 256) for actual in actual_bytes]
+        self._reserve_workspace_size_all_ubatches(sum(aligned_bytes))
+
     def _ensure_workspace_size(self, required_bytes: int) -> torch.Tensor:
         """Ensure workspace is allocated and large enough, return current workspace.
 
@@ -128,34 +213,20 @@ class WorkspaceManager:
         ubatch_id = dbo_current_ubatch_id()
         current_workspace = self._current_workspaces[ubatch_id]
         current_size = self._workspace_size_bytes(current_workspace)
+        caller_info = self._caller_info()
 
         if current_size < required_bytes:
-
-            def get_caller_info() -> str:
-                """Find first frame outside WorkspaceManager."""
-                curr_frame = inspect.currentframe()
-                if curr_frame is None:
-                    return "unknown"
-                # Walk up the stack skipping WorkspaceManager frames
-                curr_frame = curr_frame.f_back
-                while curr_frame is not None:
-                    # TODO: This only catches instance methods (self), missing
-                    # classmethods and staticmethods. Once Python 3.11+ is the
-                    # minimum supported version, use co_qualname instead:
-                    #   qualname = curr_frame.f_code.co_qualname
-                    #   if qualname.startswith("WorkspaceManager."):
-                    if isinstance(curr_frame.f_locals.get("self"), WorkspaceManager):
-                        curr_frame = curr_frame.f_back
-                        continue
-                    filename = os.path.basename(curr_frame.f_code.co_filename)
-                    return (
-                        f"{filename}:{curr_frame.f_lineno}:{curr_frame.f_code.co_name}"
-                    )
-                return "unknown"
-
             if self._locked:
+                self._log_turboquant_workspace_request(
+                    caller_info=caller_info,
+                    ubatch_id=ubatch_id,
+                    required_bytes=required_bytes,
+                    capacity_bytes=current_size,
+                    locked=True,
+                    limiting=True,
+                )
                 raise AssertionError(
-                    f"Workspace is locked but allocation from '{get_caller_info()}' "
+                    f"Workspace is locked but allocation from '{caller_info}' "
                     f"requires {required_bytes / _MB:.2f} MB, current size is "
                     f"{current_size / _MB:.2f} MB. "
                     "Workspace growth is not allowed after locking."
@@ -182,13 +253,51 @@ class WorkspaceManager:
                 logger.info(
                     "[WORKSPACE DEBUG] Resized workspace from '%s': %.2f MB -> "
                     "%.2f MB (ubatch %d)",
-                    get_caller_info(),
+                    caller_info,
                     current_size / _MB,
                     required_bytes / _MB,
                     ubatch_id,
                 )
 
+        capacity_bytes = self._workspace_size_bytes(current_workspace)
+        self._log_turboquant_workspace_request(
+            caller_info=caller_info,
+            ubatch_id=ubatch_id,
+            required_bytes=required_bytes,
+            capacity_bytes=capacity_bytes,
+            locked=self._locked,
+            limiting=False,
+        )
         return current_workspace
+
+    def _reserve_workspace_size_all_ubatches(self, required_bytes: int) -> None:
+        """Ensure every ubatch workspace is allocated and large enough."""
+        if self._locked:
+            raise AssertionError(
+                "Workspace is locked; reserve workspace before lock()."
+            )
+
+        resized_ubatches: list[int] = []
+        for ubatch_id in range(self._num_ubatches):
+            current_workspace = self._current_workspaces[ubatch_id]
+            current_size = self._workspace_size_bytes(current_workspace)
+            if current_size >= required_bytes:
+                continue
+
+            self._current_workspaces[ubatch_id] = None
+            del current_workspace
+            torch.accelerator.empty_cache()
+            self._current_workspaces[ubatch_id] = torch.empty(
+                (required_bytes,), dtype=torch.uint8, device=self._device
+            )
+            resized_ubatches.append(ubatch_id)
+
+        if resized_ubatches and envs.VLLM_DEBUG_WORKSPACE:
+            logger.info(
+                "[WORKSPACE DEBUG] Reserved %.2f MB for ubatches %s",
+                required_bytes / _MB,
+                resized_ubatches,
+            )
 
 
 def is_workspace_manager_initialized() -> bool:
@@ -256,6 +365,13 @@ def lock_workspace() -> None:
         # Now all get_workspace calls must fit in pre-allocated size
     """
     current_workspace_manager().lock()
+
+
+def reserve_simultaneous_workspace_all_ubatches(
+    *shapes_and_dtypes: tuple[tuple[int, ...], torch.dtype],
+) -> None:
+    """Reserve simultaneous workspace capacity for all ubatch slots."""
+    current_workspace_manager().reserve_simultaneous_all_ubatches(*shapes_and_dtypes)
 
 
 def unlock_workspace() -> None:

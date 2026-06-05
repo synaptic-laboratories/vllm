@@ -4,6 +4,7 @@
 import functools
 import gc
 import itertools
+import json
 import threading
 import time
 from collections import defaultdict
@@ -212,7 +213,10 @@ from vllm.v1.worker.ubatch_utils import (
     split_attn_metadata,
 )
 from vllm.v1.worker.utils import is_residual_scattered_for_sp
-from vllm.v1.worker.workspace import lock_workspace
+from vllm.v1.worker.workspace import (
+    lock_workspace,
+    reserve_simultaneous_workspace_all_ubatches,
+)
 
 from .utils import (
     AttentionGroup,
@@ -6518,6 +6522,85 @@ class GPUModelRunner(
 
         return int(total_estimate)
 
+    def _reserve_turboquant_continuation_prefill_workspace(self) -> None:
+        """Reserve TurboQuant continuation-prefill dequant buffers.
+
+        TurboQuant large continuation prefill dequants previously cached K/V
+        through WorkspaceManager. Warmup/cudagraph capture may not visit the
+        worst cached length, so reserve the largest admitted model length before
+        the workspace is locked.
+        """
+        cache_dtype = self.cache_config.cache_dtype
+        if not cache_dtype.startswith("turboquant_"):
+            return
+
+        if not hasattr(self, "kv_cache_config") or not hasattr(
+            self, "_kernel_block_sizes"
+        ):
+            return
+
+        reserved = 0
+        for group in self._kv_cache_spec_attn_group_iterator():
+            kv_cache_spec = group.kv_cache_spec
+            if not isinstance(kv_cache_spec, AttentionSpec):
+                continue
+
+            try:
+                backend_name = group.backend.get_name()
+            except AttributeError:
+                backend_name = type(group.backend).__name__
+            if backend_name != "TURBOQUANT":
+                continue
+
+            block_size = self._kernel_block_sizes[group.kv_cache_group_id]
+            alloc_len = round_up(self.max_model_len, block_size)
+            buf_shape = (
+                1,
+                kv_cache_spec.num_kv_heads,
+                alloc_len,
+                kv_cache_spec.head_size,
+            )
+            reserve_simultaneous_workspace_all_ubatches(
+                (buf_shape, torch.float16),
+                (buf_shape, torch.float16),
+            )
+            reserved += 1
+            bytes_per_ubatch = (
+                2
+                * alloc_len
+                * kv_cache_spec.num_kv_heads
+                * kv_cache_spec.head_size
+                * torch.float16.itemsize
+            )
+            logger.info(
+                "[SLL_TURBOQUANT_WORKSPACE] %s",
+                json.dumps(
+                    {
+                        "source": "reservation",
+                        "phase": "reservation",
+                        "kv_cache_group_id": group.kv_cache_group_id,
+                        "cache_dtype": cache_dtype,
+                        "max_model_len": self.max_model_len,
+                        "block_size": block_size,
+                        "alloc_len": alloc_len,
+                        "num_kv_heads": kv_cache_spec.num_kv_heads,
+                        "head_dim": kv_cache_spec.head_size,
+                        "num_ubatches": self.parallel_config.num_ubatches,
+                        "reserved_bytes_per_ubatch": bytes_per_ubatch,
+                        "total_reserved_bytes": (
+                            bytes_per_ubatch * self.parallel_config.num_ubatches
+                        ),
+                    },
+                    sort_keys=True,
+                ),
+            )
+
+        if reserved == 0:
+            logger.warning(
+                "TurboQuant cache dtype is enabled but no TurboQuant attention "
+                "group was found for continuation-prefill workspace reservation"
+            )
+
     @instrument(span_name="Capture model")
     def capture_model(self) -> int:
         if self.compilation_config.cudagraph_mode == CUDAGraphMode.NONE:
@@ -6570,6 +6653,8 @@ class GPUModelRunner(
 
         torch.accelerator.synchronize()
         torch.accelerator.empty_cache()
+
+        self._reserve_turboquant_continuation_prefill_workspace()
 
         # Lock workspace to prevent resizing during execution.
         # Max workspace sizes should have been captured during warmup/profiling.
