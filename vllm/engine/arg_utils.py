@@ -684,6 +684,8 @@ class EngineArgs:
 
     additional_config: dict[str, Any] = get_field(VllmConfig, "additional_config")
 
+    turboquant_patch_disable: bool = False
+
     use_tqdm_on_load: bool = LoadConfig.use_tqdm_on_load
     pt_load_map_location: str | dict[str, str] = LoadConfig.pt_load_map_location
 
@@ -1489,6 +1491,14 @@ class EngineArgs:
             "--additional-config", **vllm_kwargs["additional_config"]
         )
         vllm_group.add_argument(
+            "--turboquant-patch-disable",
+            action="store_true",
+            help=(
+                "Validation-only: disable the TurboQuant continuation-prefill "
+                "workspace reservation while retaining workspace telemetry."
+            ),
+        )
+        vllm_group.add_argument(
             "--structured-outputs-config", **vllm_kwargs["structured_outputs_config"]
         )
         vllm_group.add_argument("--profiler-config", **vllm_kwargs["profiler_config"])
@@ -2223,8 +2233,12 @@ class EngineArgs:
             ),
         )
 
+        additional_config = copy.deepcopy(self.additional_config)
+
         if self.gdn_prefill_backend is not None:
-            self.additional_config["gdn_prefill_backend"] = self.gdn_prefill_backend
+            additional_config["gdn_prefill_backend"] = self.gdn_prefill_backend
+        if self.turboquant_patch_disable:
+            additional_config["turboquant_patch_disable"] = True
 
         config = VllmConfig(
             model_config=model_config,
@@ -2247,7 +2261,7 @@ class EngineArgs:
             ec_transfer_config=self.ec_transfer_config,
             reasoning_config=self.reasoning_config,
             profiler_config=self.profiler_config,
-            additional_config=self.additional_config,
+            additional_config=additional_config,
             optimization_level=self.optimization_level,
             performance_mode=self.performance_mode,
             weight_transfer_config=self.weight_transfer_config,

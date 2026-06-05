@@ -234,6 +234,11 @@ if TYPE_CHECKING:
 
 logger = init_logger(__name__)
 
+
+def _turboquant_patch_disable_enabled(vllm_config: VllmConfig) -> bool:
+    return bool(vllm_config.additional_config.get("turboquant_patch_disable", False))
+
+
 AttnMetadataDict: TypeAlias = dict[str, AttentionMetadata]
 # list when ubatching is enabled
 PerLayerAttnMetadata: TypeAlias = list[AttnMetadataDict] | AttnMetadataDict
@@ -6532,6 +6537,13 @@ class GPUModelRunner(
         """
         cache_dtype = self.cache_config.cache_dtype
         if not cache_dtype.startswith("turboquant_"):
+            return
+
+        if _turboquant_patch_disable_enabled(self.vllm_config):
+            logger.info(
+                "TurboQuant continuation-prefill workspace reservation disabled "
+                "by --turboquant-patch-disable"
+            )
             return
 
         if not hasattr(self, "kv_cache_config") or not hasattr(

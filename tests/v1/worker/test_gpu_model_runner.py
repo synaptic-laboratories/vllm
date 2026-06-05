@@ -53,6 +53,29 @@ NUM_BLOCKS = 10
 DEVICE_TYPE = current_platform.device_type
 
 
+def test_turboquant_patch_disable_config_helper():
+    enabled = SimpleNamespace(additional_config={"turboquant_patch_disable": True})
+    disabled = SimpleNamespace(additional_config={})
+
+    assert gpu_model_runner_module._turboquant_patch_disable_enabled(enabled)
+    assert not gpu_model_runner_module._turboquant_patch_disable_enabled(disabled)
+
+
+def test_turboquant_patch_disable_skips_reservation_path():
+    class _Runner:
+        cache_config = SimpleNamespace(cache_dtype="turboquant_4bit_nc")
+        vllm_config = SimpleNamespace(
+            additional_config={"turboquant_patch_disable": True}
+        )
+        kv_cache_config = object()
+        _kernel_block_sizes = {}
+
+        def _kv_cache_spec_attn_group_iterator(self):
+            raise AssertionError("disabled path must not inspect attention groups")
+
+    GPUModelRunner._reserve_turboquant_continuation_prefill_workspace(_Runner())
+
+
 def initialize_kv_cache(runner: GPUModelRunner):
     """
     Only perform necessary steps in GPUModelRunner.initialize_kv_cache()

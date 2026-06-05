@@ -49,6 +49,17 @@ def test_prefix_caching_from_cli():
         args = parser.parse_args(["--prefix-caching-hash-algo", "invalid"])
 
 
+def test_turboquant_patch_disable_from_cli_sets_validation_config():
+    parser = EngineArgs.add_cli_args(FlexibleArgumentParser())
+
+    args = parser.parse_args(["--turboquant-patch-disable"])
+    engine_args = EngineArgs.from_cli_args(args=args)
+    vllm_config = engine_args.create_engine_config()
+
+    assert engine_args.turboquant_patch_disable is True
+    assert vllm_config.additional_config["turboquant_patch_disable"] is True
+
+
 @pytest.mark.skipif(_xxhash is None, reason="xxhash not installed")
 def test_prefix_caching_xxhash_from_cli():
     parser = EngineArgs.add_cli_args(FlexibleArgumentParser())

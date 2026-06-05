@@ -1,5 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
+import json
+
 import pytest
 import torch
 
@@ -64,3 +66,32 @@ def test_reservation_after_lock_is_rejected():
 
     with pytest.raises(AssertionError, match="reserve workspace before lock"):
         reserve_simultaneous_workspace_all_ubatches(((3,), torch.float16))
+
+
+def test_turboquant_runtime_workspace_request_logs_limiting_allocator(caplog):
+    init_workspace_manager(torch.device("cpu"), num_ubatches=1)
+    manager = current_workspace_manager()
+    caplog.set_level("INFO", logger="vllm.v1.worker.workspace")
+
+    manager._log_turboquant_workspace_request(
+        caller_info="turboquant_attn.py:747:_continuation_prefill",
+        ubatch_id=0,
+        required_bytes=12 * 1024 * 1024,
+        capacity_bytes=3 * 1024 * 1024,
+        locked=True,
+        limiting=True,
+    )
+
+    message = next(
+        record.message
+        for record in caplog.records
+        if "[SLL_TURBOQUANT_WORKSPACE]" in record.message
+    )
+    payload = json.loads(message.split("[SLL_TURBOQUANT_WORKSPACE] ", 1)[1])
+
+    assert payload["source"] == "runtime_request"
+    assert payload["phase"] == "continuation_prefill"
+    assert payload["locked"] is True
+    assert payload["limiting_allocator_observed"] is True
+    assert payload["requested_bytes_per_ubatch"] == 12 * 1024 * 1024
+    assert payload["capacity_bytes_per_ubatch"] == 3 * 1024 * 1024
